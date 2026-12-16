@@ -1,0 +1,89 @@
+name: DOS Android 4.4 build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_rom:
+        description: "Attempt experimental ROM compilation after source sync"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dos-anzu-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Requires a Linux self-hosted runner with the custom label "dos-build".
+    # Standard GitHub-hosted runners do not have enough SSD for this legacy ROM.
+    runs-on: [self-hosted, Linux, X64, dos-build]
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout DOS project
+        uses: actions/checkout@v4
+
+      - name: Check build machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "OS: $(uname -a)"
+          free -h
+          df -h
+          command -v git
+          command -v curl
+          command -v python3
+
+      - name: Install repo launcher if missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v repo >/dev/null 2>&1; then
+            mkdir -p "$HOME/bin"
+            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+            chmod a+x "$HOME/bin/repo"
+            echo "$HOME/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/bin:$PATH"
+          fi
+          repo version
+
+      - name: Initialize Android 4.4 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_ROOT="$RUNNER_TEMP/dos-android"
+          mkdir -p "$BUILD_ROOT"
+          cd "$BUILD_ROOT"
+          if [ ! -d .repo ]; then
+            repo init -u https://github.com/LineageOS/android.git -b cm-11.0
+          fi
+          mkdir -p .repo/local_manifests
+          curl -fsSL https://raw.githubusercontent.com/LegacyXperia/local_manifests/cm-11.0/semc.xml -o .repo/local_manifests/semc.xml
+          repo sync -c -j2 --force-sync
+
+      - name: Attempt experimental ROM build
+        if: ${{ inputs.build_rom }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dos-android"
+          . build/envsetup.sh
+          breakfast anzu
+          brunch anzu
+
+      - name: Check generated artifacts
+        if: ${{ inputs.build_rom }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PRODUCT_DIR="$RUNNER_TEMP/dos-android/out/target/product/anzu"
+          test -d "$PRODUCT_DIR"
+          find "$PRODUCT_DIR" -maxdepth 1 -type f \( -name '*.zip' -o -name 'boot.img' \) -print
+          if ! find "$PRODUCT_DIR" -maxdepth 1 -type f -name '*.zip' -print -quit | grep -q .; then
+            echo "::error::No flashable ZIP was produced. Do not flash."
+            exit 1
+          fi
