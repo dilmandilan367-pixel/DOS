@@ -3,8 +3,13 @@ name: DOS Android 4.4 build
 on:
   workflow_dispatch:
     inputs:
+      sync_sources:
+        description: "Download the LegacyXperia Android 4.4 source (requires at least 40 GB free disk)"
+        required: true
+        type: boolean
+        default: false
       build_rom:
-        description: "Attempt experimental ROM compilation after source sync"
+        description: "Attempt experimental ROM compilation (also syncs sources)"
         required: true
         type: boolean
         default: false
@@ -18,49 +23,63 @@ concurrency:
 
 jobs:
   build:
-    # Requires a Linux self-hosted runner with the custom label "dos-build".
-    # Standard GitHub-hosted runners do not have enough SSD for this legacy ROM.
-    runs-on: [self-hosted, Linux, X64, dos-build]
+    # GitHub-hosted Ubuntu VM. No self-hosted Linux machine is required.
+    runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
       - name: Checkout DOS project
         uses: actions/checkout@v4
 
-      - name: Check build machine
+      - name: Inspect GitHub build machine
         shell: bash
         run: |
           set -euo pipefail
           echo "OS: $(uname -a)"
+          echo "CPU cores: $(nproc)"
+          echo "Memory:"
           free -h
+          echo "Disk:"
           df -h
+          echo "Available disk in RUNNER_TEMP:"
+          df -BG --output=avail "$RUNNER_TEMP" | tail -n 1
           command -v git
           command -v curl
           command -v python3
 
-      - name: Install repo launcher if missing
+      - name: Check disk space for Android source
+        if: ${{ inputs.sync_sources || inputs.build_rom }}
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v repo >/dev/null 2>&1; then
-            mkdir -p "$HOME/bin"
-            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
-            chmod a+x "$HOME/bin/repo"
-            echo "$HOME/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/bin:$PATH"
+          AVAILABLE_GB="$(df -BG --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -dc '0-9')"
+          echo "Available disk: ${AVAILABLE_GB} GB"
+          if [ "$AVAILABLE_GB" -lt 40 ]; then
+            echo "::error::This standard GitHub-hosted runner does not have the 40 GB free disk required by the DOS source-sync plan. Stop here rather than running out of disk."
+            echo "Use an eligible GitHub larger Ubuntu runner with at least 150 GB SSD, then update runs-on to its configured label."
+            exit 1
           fi
-          repo version
 
-      - name: Initialize Android 4.4 source
+      - name: Install repo launcher
+        if: ${{ inputs.sync_sources || inputs.build_rom }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/repo" version
+
+      - name: Initialize and sync Android 4.4 source
+        if: ${{ inputs.sync_sources || inputs.build_rom }}
         shell: bash
         run: |
           set -euo pipefail
           BUILD_ROOT="$RUNNER_TEMP/dos-android"
           mkdir -p "$BUILD_ROOT"
           cd "$BUILD_ROOT"
-          if [ ! -d .repo ]; then
-            repo init -u https://github.com/LineageOS/android.git -b cm-11.0
-          fi
+          repo init -u https://github.com/LineageOS/android.git -b cm-11.0
           mkdir -p .repo/local_manifests
           curl -fsSL https://raw.githubusercontent.com/LegacyXperia/local_manifests/cm-11.0/semc.xml -o .repo/local_manifests/semc.xml
           repo sync -c -j2 --force-sync
@@ -87,3 +106,14 @@ jobs:
             echo "::error::No flashable ZIP was produced. Do not flash."
             exit 1
           fi
+
+      - name: Upload experimental ROM artifact
+        if: ${{ inputs.build_rom && success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: DOS-anzu-experimental
+          path: |
+            ${{ runner.temp }}/dos-android/out/target/product/anzu/*.zip
+            ${{ runner.temp }}/dos-android/out/target/product/anzu/boot.img
+          if-no-files-found: error
+          retention-days: 7
